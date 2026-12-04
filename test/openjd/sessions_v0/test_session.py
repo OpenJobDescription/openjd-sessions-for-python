@@ -873,8 +873,8 @@ class TestSessionCallbacks:
 class TestSessionRunTask_2023_09:  # noqa: N801
     """Testing running tasks with the 2023-09 schema."""
 
-    @staticmethod
     @pytest.fixture
+    @staticmethod
     def fix_basic_task_script(python_exe: str) -> StepScript_2023_09:
         return StepScript_2023_09(
             actions=StepActions_2023_09(
@@ -894,8 +894,8 @@ class TestSessionRunTask_2023_09:  # noqa: N801
             ],
         )
 
-    @staticmethod
     @pytest.fixture
+    @staticmethod
     def fix_foo_baz_environment() -> Environment_2023_09:
         return Environment_2023_09(
             name="FooBazEnvironment",
@@ -2683,16 +2683,16 @@ class TestSimplifiedEnvironmentVariableChanges:
         # THEN
         assert simplified._to_set == set_result
 
-    @staticmethod
     @pytest.fixture
+    @staticmethod
     def fix_simple_unset_foo() -> SimplifiedEnvironmentVariableChanges:
         empty_str_dict: dict[str, str] = dict()
         simplified = SimplifiedEnvironmentVariableChanges(empty_str_dict)
         simplified.simplify_ordered_changes([EnvironmentVariableUnsetChange("FOO")])
         return simplified
 
-    @staticmethod
     @pytest.fixture
+    @staticmethod
     def fix_simple_foo_to_corge() -> SimplifiedEnvironmentVariableChanges:
         return SimplifiedEnvironmentVariableChanges({"FOO": "corge"})
 
@@ -2754,8 +2754,8 @@ class TestEnvironmentVariablesInTasks_2023_09:
     """Tests that environment variables defined in Environments are properly made available
     when running tasks in the same session."""
 
-    @staticmethod
     @pytest.fixture
+    @staticmethod
     def step_script_definition(python_exe: str) -> StepScript_2023_09:
         return StepScript_2023_09(
             embeddedFiles=[
@@ -3698,8 +3698,8 @@ class TestEnvironmentVariablesInTasks_2023_09:
 class TestSessionRunTaskWithoutSessionEnv_2023_09:  # noqa: N801
     """Testing running tasks without session environment variables with the 2023-09 schema."""
 
-    @staticmethod
     @pytest.fixture
+    @staticmethod
     def fix_basic_task_script(python_exe: str) -> StepScript_2023_09:
         return StepScript_2023_09(
             actions=StepActions_2023_09(
@@ -3719,8 +3719,8 @@ class TestSessionRunTaskWithoutSessionEnv_2023_09:  # noqa: N801
             ],
         )
 
-    @staticmethod
     @pytest.fixture
+    @staticmethod
     def fix_foo_baz_environment() -> Environment_2023_09:
         return Environment_2023_09(
             name="FooBazEnvironment",
