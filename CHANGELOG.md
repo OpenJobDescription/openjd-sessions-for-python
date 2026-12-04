@@ -1,3 +1,13 @@
+## 0.15.0 (2026-12-04)
+
+
+### Features
+* require openjd-model 0.15 (#385) ([`0bfdedc`](https://github.com/OpenJobDescription/openjd-sessions-for-python/commit/0bfdedc7f1c878a7d0b74bb46cdcbf823b3c49ce))
+
+### Bug Fixes
+* normalize Rust-emitted log record tags in openjd.sessions._v1 (#377) ([`37b6cbe`](https://github.com/OpenJobDescription/openjd-sessions-for-python/commit/37b6cbefbab318bc2990da0813bbac4f4c8158a7))
+
+
 ## 0.14.0 (2026-10-20)
 
 
