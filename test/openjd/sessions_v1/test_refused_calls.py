@@ -130,8 +130,8 @@ def test_clear_ending_only_on_a_ready_session_raises(tmp_path: Path) -> None:
 def test_run_subprocess_timeout_is_checked(
     tmp_path: Path, timeout: int, error: type[Exception], message: str
 ) -> None:
-    """``timeout=0`` reaches the crate, which refuses it. Before, the wrapper
-    turned it into no timeout."""
+    """``timeout=0`` reaches the crate, which refuses it. The wrapper must
+    pass zero through rather than treat it as no timeout."""
     with Session(
         session_id=uuid.uuid4().hex, job_parameter_values={}, session_root_directory=tmp_path
     ) as session:
@@ -145,8 +145,8 @@ def test_run_subprocess_timeout_is_checked(
 
 def test_cancel_with_a_zero_time_limit_terminates_at_once(tmp_path: Path) -> None:
     """``timedelta(0)`` reaches the crate, which terminates at once instead of
-    giving the action its notify-then-terminate grace period. Before, the
-    wrapper turned it into no time limit."""
+    giving the action its notify-then-terminate grace period. The wrapper
+    must pass zero through rather than treat it as no time limit."""
     from datetime import timedelta
 
     # Ignore the notify signal: SIGTERM on POSIX, CTRL_BREAK (SIGBREAK) on

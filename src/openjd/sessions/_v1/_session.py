@@ -63,7 +63,8 @@ class Session:
 
     An action that fails, is canceled or times out makes the session
     ending-only (``READY_ENDING``), even after
-    ``exit_environment(keep_session_running=True)``. ``clear_ending_only()``
+    ``exit_environment(keep_session_running=True)``, and so does
+    ``exit_environment(keep_session_running=False)``. ``clear_ending_only()``
     takes it back to ``READY``.
 
     The actions run on a background thread that logs through ``logging``,
@@ -147,10 +148,10 @@ class Session:
 
         status = self._rust_session.action_status
         # Synthesize a RUNNING ActionStatus. The binding returns once the
-        # action is running, so action_status normally describes it; it is
-        # already terminal when the action ended before the call returned
-        # (an environment with no script). Default the directive fields to
-        # None / 0.0 if it is missing.
+        # action is running, so action_status normally describes it; it can
+        # already be terminal, for example when the action had no script or
+        # ended at once. Default the directive fields to None / 0.0 if it is
+        # missing.
         running_status = ActionStatus(
             state=ActionState.RUNNING,
             exit_code=None,
@@ -394,7 +395,7 @@ class Session:
 
         Raises ``SessionRuntimeError`` if the session isn't ``READY``, if
         ``command`` is blank, or if ``timeout`` is zero, and ``ValueError``
-        if ``timeout`` is negative.
+        if ``timeout`` is negative, NaN or infinite.
         """
         self._rust_session.run_subprocess(
             command=command,
