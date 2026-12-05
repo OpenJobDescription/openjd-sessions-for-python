@@ -58,8 +58,10 @@ class Session:
     ``run_subprocess`` unless the session is ``READY``, ``exit_environment``
     unless it is ``READY`` or ``READY_ENDING``, an unknown, out-of-order or
     duplicate environment identifier, and a call while another action runs.
-    An accepted call returns once its action is running, and its outcome,
-    errors included, is reported on ``action_status`` and to the callback.
+    An accepted call returns once its action is running, or once it has
+    ended if it runs no subprocess (an environment with no onEnter or
+    onExit), and its outcome, errors included, is reported on
+    ``action_status`` and to the callback.
 
     An action that fails, is canceled or times out makes the session
     ending-only (``READY_ENDING``), even after
