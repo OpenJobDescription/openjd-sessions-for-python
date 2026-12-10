@@ -1272,3 +1272,51 @@ class TestCancelInfoWriteFailureIsContained:
             # than leaving the child running with no scheduled kill.
             assert live_child.terminate.called
             assert not live_child.notify.called
+
+
+@pytest.mark.skipif(not is_posix(), reason="the shell script wrapper is posix-only")
+class TestShellScriptWriteFailureFailsTheAction:
+    """A failure to write the action's shell script must fail the action.
+
+    The write raised out of _run() through the public Session API, leaving the
+    runner neither running nor failed and the caller's callback never told.
+    It now takes the same path as a failed launch.
+    """
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            OSError("Refusing to write: it is a hard link"),
+            PermissionError(13, "Permission denied"),
+        ],
+        ids=["rejected-destination", "permission-denied"],
+    )
+    @pytest.mark.usefixtures("message_queue", "queue_handler")
+    def test_write_failure_fails_the_action(
+        self,
+        error: Exception,
+        tmp_path: Path,
+        message_queue: SimpleQueue,
+        queue_handler: QueueHandler,
+    ) -> None:
+        # GIVEN
+        logger = build_logger(queue_handler)
+        callback = MagicMock()
+        runner = TerminatingRunner(
+            logger=logger, session_working_directory=tmp_path, callback=callback
+        )
+
+        # WHEN
+        with patch("openjd.sessions._runner_base.write_file_for_user", side_effect=error):
+            runner._run(["echo", "hello"])
+
+        # THEN no exception escaped, and the action is failed with the reason surfaced
+        assert runner.state == ScriptRunnerState.FAILED
+        callback.assert_called_once_with(ActionState.FAILED)
+        messages = collect_queue_messages(message_queue)
+        assert any(m.startswith("openjd_fail") and str(error) in m for m in messages)
+        # AND no subprocess was started
+        assert runner._process is None
+        # AND the runner cannot be reused for a second launch
+        with pytest.raises(RuntimeError):
+            runner._run(["echo", "hello"])

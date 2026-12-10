@@ -857,24 +857,33 @@ class ScriptRunnerBase(ABC):
             self._launched = True
             if is_posix():
                 script = self._generate_command_shell_script(args)
-                filehandle, filename = mkstemp(
-                    dir=self._session_working_directory, suffix=".sh", text=True
-                )
-                os.close(filehandle)
-                # Create the shell script, and make it runnable by the owner.
-                # If user is defined, then this will make it owned by that user's group.
-                write_file_for_user(
-                    Path(filename),
-                    script,
-                    user=self._user,
-                    additional_permissions=stat.S_IXUSR | stat.S_IXGRP,
-                )
-                self._logger.debug(
-                    f"Wrote the following script to {filename}:\n{script}",
-                    extra=LogExtraInfo(
-                        openjd_log_content=LogContent.FILE_PATH | LogContent.FILE_CONTENTS
-                    ),
-                )
+                # A failure to create or write the script is a failed launch, not an
+                # exception for the caller of the public Session API: raised from
+                # here, it would leave the action neither running nor failed, with
+                # the callback never told. Record it and dispatch it outside the
+                # lock, like the Windows launch failure below.
+                try:
+                    filehandle, filename = mkstemp(
+                        dir=self._session_working_directory, suffix=".sh", text=True
+                    )
+                    os.close(filehandle)
+                    # Create the shell script, and make it runnable by the owner.
+                    # If user is defined, then this will make it owned by that user's group.
+                    write_file_for_user(
+                        Path(filename),
+                        script,
+                        user=self._user,
+                        additional_permissions=stat.S_IXUSR | stat.S_IXGRP,
+                    )
+                except OSError as e:
+                    launch_failure = f"Could not write the action's shell script: {e}"
+                else:
+                    self._logger.debug(
+                        f"Wrote the following script to {filename}:\n{script}",
+                        extra=LogExtraInfo(
+                            openjd_log_content=LogContent.FILE_PATH | LogContent.FILE_CONTENTS
+                        ),
+                    )
             else:
                 try:
                     args = locate_windows_executable(

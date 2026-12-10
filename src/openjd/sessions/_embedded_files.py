@@ -25,6 +25,8 @@ from ._os_checker import is_windows
 
 if is_windows():
     from ._win32._helpers import get_process_user  # type: ignore
+else:
+    import grp
 
 __all__ = ("EmbeddedFilesScope", "EmbeddedFiles")
 
@@ -88,6 +90,26 @@ def chown_group(path: Path, group: str) -> None:
         raise OSError(f"Could not set the group of {str(path)} to '{group}': {err}") from err
 
 
+def fchown_group(fd: int, path: Path, group: str) -> None:
+    """Set the group ownership of the open file ``fd``, reporting failure as ``OSError``.
+
+    The descriptor counterpart of :func:`chown_group`. Changing ownership through
+    the descriptor applies to the inode that was opened and validated, whereas a
+    by-path change resolves the name again and follows whatever a symlink placed
+    there in the meantime points at. ``path`` is used only in the error message.
+
+    ``grp.getgrnam`` raises ``KeyError`` (a ``LookupError``) for an unknown group;
+    it is translated to ``OSError`` for the same reason as in :func:`chown_group`.
+
+    POSIX only.
+    """
+    try:
+        gid = grp.getgrnam(group).gr_gid  # type: ignore
+    except KeyError as err:
+        raise OSError(f"Could not set the group of {str(path)} to '{group}': {err}") from err
+    os.fchown(fd, -1, gid)  # type: ignore
+
+
 def _unsupported_embedded_file_model(file: EmbeddedFileType) -> RuntimeError:
     """The error for an embedded file from a schema this class does not implement.
 
@@ -136,6 +158,68 @@ def _validate_embedded_filename(filename: str) -> None:
         )
 
 
+def _open_parent_directory_posix(directory: Path) -> int:
+    """Open ``directory`` for use as ``dir_fd`` after confirming it is a real
+    directory owned by this process.
+
+    The destination's directory can sit inside the session directory, which the
+    job user can write to, so the directory entry itself could be replaced with a
+    symlink to a directory elsewhere. ``O_NOFOLLOW`` refuses that at the open, and
+    the owner check refuses a directory someone else created. Opening the file
+    relative to this descriptor then pins the directory for the rest of the write.
+
+    Raises:
+        OSError: if the directory cannot be opened, is not a directory, or is
+            owned by another user.
+    """
+    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)  # type: ignore
+    try:
+        st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError(f"Refusing to write into {str(directory)}: it is not a directory")
+        this_uid = os.geteuid()  # type: ignore
+        if st.st_uid != this_uid:
+            raise OSError(
+                f"Refusing to write into {str(directory)}: it is owned by uid {st.st_uid}, "
+                f"not by this process' uid ({this_uid})"
+            )
+    except BaseException:
+        os.close(dir_fd)
+        raise
+    return dir_fd
+
+
+def _validate_opened_file_posix(fd: int, filename: Path) -> None:
+    """Confirm that the opened destination is a file this process may rewrite.
+
+    Runs before any byte is written or truncated. Opening without ``O_TRUNC`` and
+    checking here first is what keeps a rejected file intact: ``O_TRUNC`` would
+    empty whatever the name resolved to before there was a descriptor to inspect.
+
+    - Not a regular file: a FIFO or device node planted at the path.
+    - More than one link: a hard link to a file elsewhere. ``O_NOFOLLOW`` does not
+      apply to hard links, and the other name may be a file this process owns, so
+      the owner check below would not catch it.
+    - Owned by another uid: a file someone else created at the path.
+
+    Raises:
+        OSError: if any of the above holds.
+    """
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(f"Refusing to write {str(filename)}: it is not a regular file")
+    if st.st_nlink != 1:
+        raise OSError(
+            f"Refusing to write {str(filename)}: it has {st.st_nlink} hard links, expected 1"
+        )
+    this_uid = os.geteuid()  # type: ignore
+    if st.st_uid != this_uid:
+        raise OSError(
+            f"Refusing to write {str(filename)}: it is owned by uid {st.st_uid}, "
+            f"not by this process' uid ({this_uid})"
+        )
+
+
 def write_file_for_user(
     filename: Path,
     data: str,
@@ -148,8 +232,10 @@ def write_file_for_user(
     # flags:
     #  O_WRONLY - open for writing
     #  O_CREAT - create if it does not exist
-    #  O_TRUNC - truncate the file. If we overwrite an existing file, then we
-    #            need to clear its contents.
+    #  O_TRUNC - (Windows only) truncate the file. If we overwrite an existing
+    #            file, then we need to clear its contents. On POSIX the file is
+    #            instead truncated with ftruncate() after the opened file has been
+    #            validated, so that a rejected file is never emptied.
     #  O_BINARY - (Windows only) prevent automatic \n to \r\n conversion
     #  O_NOFOLLOW - (POSIX only) refuse to open the final path component if it
     #            is a symbolic link. This prevents a symlink planted at the
@@ -158,41 +244,67 @@ def write_file_for_user(
     #            file outside the session directory. O_NOFOLLOW only guards the
     #            final component, so it is paired with the basename validation
     #            and containment check performed before the write.
+    #  O_NONBLOCK - (POSIX only) do not wait for a reader if the path is a FIFO.
+    #            Without it, a FIFO planted at the destination blocks the open
+    #            forever. A FIFO that does have a reader opens, and is then
+    #            rejected because it is not a regular file. O_NONBLOCK has no
+    #            effect on writes to a regular file.
     #  O_EXCL (intentionally not present) - fail if file exists
     #    - We exclude this 'cause we expect to be writing the same embedded file
     #      into the same location repeatedly with different contents as we run
     #      multiple Tasks in the same Session.
     #    - O_NOFOLLOW is used instead of O_EXCL to block symlink redirection
     #      while still allowing the file to be rewritten across Tasks.
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    flags = os.O_WRONLY | os.O_CREAT
+    if os.name != "posix":
+        flags |= os.O_TRUNC
     # On Windows, use O_BINARY to prevent automatic line ending conversion
     # since we handle line endings explicitly via _convert_line_endings
     flags |= getattr(os, "O_BINARY", 0)
     # O_NOFOLLOW is not defined on Windows; getattr(..., 0) makes this a no-op there.
     flags |= getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_NONBLOCK", 0)
     # mode:
     #  S_IRUSR - Read by owner
     #  S_IWUSR - Write by owner
     mode = stat.S_IRUSR | stat.S_IWUSR | (additional_permissions & stat.S_IRWXU)
     converted_data = _convert_line_endings(data, end_of_line)
+
+    if os.name == "posix":
+        # Every check and every ownership or mode change below goes through a
+        # descriptor. The session directory is writable by the job user, so a
+        # by-path call made after the open would resolve the name again and
+        # follow whatever had been put there in the meantime.
+        dir_fd = _open_parent_directory_posix(filename.parent)
+        try:
+            with _open_context(filename.name, flags, mode=mode, dir_fd=dir_fd) as fd:
+                # Validate before truncating, so a rejected file keeps its contents.
+                _validate_opened_file_posix(fd, filename)
+                os.ftruncate(fd, 0)
+                os.write(fd, converted_data.encode("utf-8"))
+
+                if user is not None:
+                    user = cast(PosixSessionUser, user)
+                    # Set the group of the file
+                    fchown_group(fd, filename, user.group)
+                    # Update the permissions to include the group after the group is changed
+                    # Note: Only after changing group for security in case the group-ownership
+                    # change fails. fchown_group raises on failure, so the group bits are never
+                    # added to a file still owned by the original group.
+                    mode |= stat.S_IRGRP | stat.S_IWGRP | (additional_permissions & stat.S_IRWXG)
+
+                # The file may have already existed before calling this function (e.g. created
+                # by mkstemp) so unconditionally set the file permissions to ensure that
+                # additional_permissions are set.
+                os.fchmod(fd, mode)  # type: ignore
+        finally:
+            os.close(dir_fd)
+        return
+
     with _open_context(filename, flags, mode=mode) as fd:
         os.write(fd, converted_data.encode("utf-8"))
 
-    if os.name == "posix":
-        if user is not None:
-            user = cast(PosixSessionUser, user)
-            # Set the group of the file
-            chown_group(filename, user.group)
-            # Update the permissions to include the group after the group is changed
-            # Note: Only after changing group for security in case the group-ownership
-            # change fails.
-            mode |= stat.S_IRGRP | stat.S_IWGRP | (additional_permissions & stat.S_IRWXG)
-
-        # The file may have already existed before calling this function (e.g. created by mkstemp)
-        # so unconditionally set the file permissions to ensure that additional_permissions are set.
-        os.chmod(filename, mode=mode)
-
-    elif os.name == "nt":
+    if os.name == "nt":
         if user is not None:
             user = cast(WindowsSessionUser, user)
             process_user = get_process_user()

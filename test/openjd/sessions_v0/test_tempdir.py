@@ -186,13 +186,13 @@ class TestTempDirPosix:
         before = set(os.listdir(tmp_path))
         original_mode = stat.S_IMODE(os.stat(tmp_path).st_mode)
 
-        def fail_and_make_the_parent_unwritable(path: Path, group: str) -> None:
+        def fail_and_make_the_parent_unwritable(fd: int, path: Path, group: str) -> None:
             os.chmod(tmp_path, stat.S_IRUSR | stat.S_IXUSR)
             raise OSError(f"no such group: {group}")
 
         try:
             with patch(
-                "openjd.sessions._tempdir.chown_group",
+                "openjd.sessions._tempdir.fchown_group",
                 side_effect=fail_and_make_the_parent_unwritable,
             ):
                 # WHEN
@@ -208,6 +208,42 @@ class TestTempDirPosix:
             # Restored to what it was, so that this test's temporary directory can
             # be collected however pytest chose to create it.
             os.chmod(tmp_path, original_mode)
+
+    def test_ownership_change_does_not_follow_a_replaced_directory(self, tmp_path: Path) -> None:
+        """The group and mode are applied to the directory that was opened, never
+        re-resolved by name: if the new directory is replaced by a symlink before
+        its ownership is changed, construction fails and the link's target keeps
+        its group and mode.
+        """
+        # GIVEN a group this process is a member of, other than the victim's
+        victim = tmp_path / "victim"
+        victim.mkdir(mode=0o700)
+        victim_stat = os.stat(victim)
+        candidates = [
+            (gid, name) for gid, name in resolvable_member_groups() if gid != victim_stat.st_gid
+        ]
+        if not candidates:
+            pytest.skip("this process is a member of no group other than the victim's")
+        group_name = candidates[0][1]
+        user = PosixSessionUser(user=pwd.getpwuid(os.geteuid()).pw_name, group=group_name)  # type: ignore
+        sessions = tmp_path / "sessions"
+        sessions.mkdir()
+
+        def mkdtemp_then_swap_for_symlink(**kwargs: Any) -> str:
+            path = mkdtemp(**kwargs)
+            os.rmdir(path)
+            os.symlink(victim, path, target_is_directory=True)
+            return path
+
+        # WHEN
+        with patch("openjd.sessions._tempdir.mkdtemp", side_effect=mkdtemp_then_swap_for_symlink):
+            with pytest.raises(RuntimeError):
+                TempDir(dir=sessions, user=user)
+
+        # THEN
+        after = os.stat(victim)
+        assert after.st_gid == victim_stat.st_gid
+        assert stat.S_IMODE(after.st_mode) == 0o700
 
     def test_defaults(self) -> None:
         # GIVEN
