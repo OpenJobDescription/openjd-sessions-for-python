@@ -1149,7 +1149,7 @@ class TestWriteFileForUserDescriptorChecks:
         # GIVEN a FIFO at the destination and nothing reading from it. A blocking
         # open for writing would wait here forever for a reader.
         fifo = tmp_path / "embedded.txt"
-        os.mkfifo(fifo, 0o600)
+        os.mkfifo(fifo, 0o600)  # type: ignore
 
         # WHEN / THEN
         with pytest.raises(OSError):
@@ -1160,8 +1160,8 @@ class TestWriteFileForUserDescriptorChecks:
     def test_fifo_with_reader_is_rejected(self, tmp_path: Path) -> None:
         # GIVEN a FIFO at the destination that has a reader, so the open succeeds
         fifo = tmp_path / "embedded.txt"
-        os.mkfifo(fifo, 0o600)
-        reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        os.mkfifo(fifo, 0o600)  # type: ignore
+        reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)  # type: ignore
         try:
             # WHEN / THEN
             with pytest.raises(OSError, match="not a regular file"):
