@@ -6,7 +6,7 @@ import sys
 from ._logging import LoggerAdapter, LogContent, LogExtraInfo
 from pathlib import Path
 from shutil import rmtree
-from ._embedded_files import chown_group
+from ._embedded_files import fchown_group
 from tempfile import gettempdir, mkdtemp
 from typing import Any, Optional, cast
 
@@ -300,19 +300,7 @@ class TempDir:
             if user:
                 if is_posix():
                     user = cast(PosixSessionUser, user)
-                    # Change ownership
-                    try:
-                        # chown_group, not shutil.chown: an unresolvable group name
-                        # raises LookupError, which this handler would not catch.
-                        chown_group(self.path, user.group)
-                    except OSError as err:
-                        raise RuntimeError(
-                            f"Could not change ownership of directory '{str(dir)}' (error: {str(err)}). Please ensure that uid {os.geteuid()} is a member of group {user.group}."  # type: ignore
-                        )
-                    # Update the permissions to include the group after the group is changed
-                    # Note: Only after changing group for security in case the group-ownership
-                    # change fails.
-                    os.chmod(self.path, mode=stat.S_IRWXU | stat.S_IRWXG)
+                    self._set_group_and_mode_posix(dir, user)
                 elif is_windows():
                     user = cast(WindowsSessionUser, user)
                     try:
@@ -330,6 +318,48 @@ class TempDir:
             # cleanup problem must not replace it.
             rmtree(self.path, ignore_errors=True)
             raise
+
+    def _set_group_and_mode_posix(self, dir: Path, user: PosixSessionUser) -> None:
+        """Give the session user's group access to the new directory.
+
+        Both changes go through one descriptor opened with ``O_NOFOLLOW``, as in
+        :func:`_prepare_temp_dir_root_posix`. By-path calls would resolve the name
+        again, so if the entry were replaced with a symlink after mkdtemp(), they
+        would change the group and widen the mode of the link's target instead.
+
+        Raises:
+            RuntimeError: if the directory cannot be opened as a real directory,
+                or its group or mode cannot be changed.
+        """
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY  # type: ignore
+        try:
+            fd = os.open(self.path, flags)
+        except OSError as err:
+            raise RuntimeError(
+                f"Could not open the new temp directory '{str(self.path)}' to set its "
+                f"permissions (error: {str(err)})"
+            )
+        try:
+            # Change ownership
+            try:
+                # fchown_group, not shutil.chown: an unresolvable group name
+                # raises LookupError, which this handler would not catch.
+                fchown_group(fd, self.path, user.group)
+            except OSError as err:
+                raise RuntimeError(
+                    f"Could not change ownership of directory '{str(dir)}' (error: {str(err)}). Please ensure that uid {os.geteuid()} is a member of group {user.group}."  # type: ignore
+                )
+            # Update the permissions to include the group after the group is changed
+            # Note: Only after changing group for security in case the group-ownership
+            # change fails.
+            try:
+                os.fchmod(fd, stat.S_IRWXU | stat.S_IRWXG)  # type: ignore
+            except OSError as err:
+                raise RuntimeError(
+                    f"Could not set permissions of directory '{str(self.path)}' (error: {str(err)})"
+                )
+        finally:
+            os.close(fd)
 
     def cleanup(self) -> None:
         """Deletes the temporary directory and all of its contents.

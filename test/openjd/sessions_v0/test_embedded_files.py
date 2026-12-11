@@ -6,6 +6,9 @@ import stat
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import mkstemp
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 from openjd.sessions._os_checker import is_posix, is_windows
 import pytest
@@ -1085,3 +1088,225 @@ class TestChownGroup:
         # Same class, same errno, and no re-raise chain: it is the original error.
         assert excinfo.value.errno == errno.ENOENT
         assert excinfo.value.__cause__ is None
+
+
+def _fstat_reporting_foreign_owner(file_type_check: Any) -> Any:
+    """An ``os.fstat`` that reports a different owner for descriptors of one file type.
+
+    A single-user test cannot create a file owned by another uid, so the owner
+    check is driven by reporting a uid other than this process' for the inode
+    kind under test (a regular file, or a directory) and the real result for
+    everything else.
+    """
+    real_fstat = os.fstat
+
+    def _fstat(fd: int) -> Any:
+        result = real_fstat(fd)
+        if not file_type_check(result.st_mode):
+            return result
+        return SimpleNamespace(
+            st_mode=result.st_mode,
+            st_nlink=result.st_nlink,
+            st_uid=result.st_uid + 1,
+            st_gid=result.st_gid,
+        )
+
+    return _fstat
+
+
+@pytest.mark.skipif(not is_posix(), reason="descriptor-based checks are posix-specific")
+class TestWriteFileForUserDescriptorChecks:
+    """write_file_for_user() must make every check and every ownership or mode
+    change on the inode it opened, never on the path.
+
+    The session directory is group-writable for the job user, so any entry in it
+    can be replaced between two operations that each resolve the name. These
+    tests plant the replacements a job user could create and require that the
+    write is refused without touching the file the replacement points at.
+    """
+
+    def test_hardlink_on_path_is_rejected(self, tmp_path: Path) -> None:
+        # GIVEN a file outside the session directory, hard-linked into it
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        victim = outside / "victim.txt"
+        victim.write_text("original-contents")
+        os.chmod(victim, 0o600)
+        session_dir = tmp_path / "session"
+        session_dir.mkdir()
+        link = session_dir / "embedded.txt"
+        os.link(victim, link)
+
+        # WHEN / THEN
+        with pytest.raises(OSError, match="hard link"):
+            write_file_for_user(link, "overwritten", user=None)
+        # AND the linked file is neither truncated, rewritten, nor widened
+        assert victim.read_text() == "original-contents"
+        assert stat.S_IMODE(os.stat(victim).st_mode) == 0o600
+
+    @pytest.mark.timeout(10)
+    def test_fifo_without_reader_is_rejected_without_blocking(self, tmp_path: Path) -> None:
+        # GIVEN a FIFO at the destination and nothing reading from it. A blocking
+        # open for writing would wait here forever for a reader.
+        fifo = tmp_path / "embedded.txt"
+        os.mkfifo(fifo, 0o600)  # type: ignore
+
+        # WHEN / THEN
+        with pytest.raises(OSError):
+            write_file_for_user(fifo, "data", user=None)
+        assert stat.S_ISFIFO(os.lstat(fifo).st_mode)
+
+    @pytest.mark.timeout(10)
+    def test_fifo_with_reader_is_rejected(self, tmp_path: Path) -> None:
+        # GIVEN a FIFO at the destination that has a reader, so the open succeeds
+        fifo = tmp_path / "embedded.txt"
+        os.mkfifo(fifo, 0o600)  # type: ignore
+        reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)  # type: ignore
+        try:
+            # WHEN / THEN
+            with pytest.raises(OSError, match="not a regular file"):
+                write_file_for_user(fifo, "data", user=None)
+            # AND nothing was written into the pipe: with the rejected writer
+            # closed, the reader sees end-of-file rather than data.
+            assert os.read(reader, 16) == b""
+        finally:
+            os.close(reader)
+
+    def test_file_not_owned_by_this_user_is_rejected(self, tmp_path: Path) -> None:
+        # GIVEN an existing file that reports an owner other than this process
+        target = tmp_path / "embedded.txt"
+        target.write_text("original-contents")
+        os.chmod(target, 0o600)
+
+        # WHEN / THEN
+        with patch(
+            "openjd.sessions._embedded_files.os.fstat",
+            side_effect=_fstat_reporting_foreign_owner(stat.S_ISREG),
+        ):
+            with pytest.raises(OSError, match="owned by uid"):
+                write_file_for_user(target, "overwritten", user=None)
+        # AND the check ran before the truncate
+        assert target.read_text() == "original-contents"
+        assert stat.S_IMODE(os.stat(target).st_mode) == 0o600
+
+    def test_parent_not_owned_by_this_user_is_rejected(self, tmp_path: Path) -> None:
+        # GIVEN a destination directory that reports an owner other than this process
+        target = tmp_path / "embedded.txt"
+
+        # WHEN / THEN
+        with patch(
+            "openjd.sessions._embedded_files.os.fstat",
+            side_effect=_fstat_reporting_foreign_owner(stat.S_ISDIR),
+        ):
+            with pytest.raises(OSError, match="owned by uid"):
+                write_file_for_user(target, "data", user=None)
+        assert not target.exists()
+
+    def test_symlinked_parent_is_rejected(self, tmp_path: Path) -> None:
+        # GIVEN a destination directory that is a symlink to another directory
+        real_dir = tmp_path / "real"
+        real_dir.mkdir()
+        victim = real_dir / "embedded.txt"
+        victim.write_text("original-contents")
+        os.chmod(victim, 0o600)
+        link_dir = tmp_path / "session"
+        link_dir.symlink_to(real_dir, target_is_directory=True)
+
+        # WHEN / THEN
+        with pytest.raises(OSError):
+            write_file_for_user(link_dir / "embedded.txt", "overwritten", user=None)
+        # AND the file behind the link is untouched
+        assert victim.read_text() == "original-contents"
+        assert stat.S_IMODE(os.stat(victim).st_mode) == 0o600
+
+    def test_rewrite_of_own_file_keeps_content_group_and_mode(self, tmp_path: Path) -> None:
+        """The normal case: rewriting an embedded file this process already wrote
+        (owned by this uid, one link, a regular file) must still succeed, and
+        produce the same content, group, and mode as the by-path code did.
+        """
+        # GIVEN a group this process is a member of, preferring one that the new
+        # file would not inherit, so the gid assertion proves the group was set
+        candidates = resolvable_member_groups()
+        if not candidates:
+            pytest.skip("this process is not a member of any group that has a name")
+        inherited_gid = os.stat(tmp_path).st_gid
+        gid, group = next(
+            ((gid, name) for gid, name in candidates if gid != inherited_gid), candidates[0]
+        )
+        user = PosixSessionUser(user="unused-by-this-path", group=group)
+        target = tmp_path / "embedded.sh"
+        runnable = stat.S_IXUSR | stat.S_IXGRP
+
+        # WHEN written once, then rewritten with shorter content
+        write_file_for_user(target, "first version, longer", user, additional_permissions=runnable)
+        write_file_for_user(target, "second", user, additional_permissions=runnable)
+
+        # THEN
+        assert target.read_text() == "second"
+        statinfo = os.stat(target)
+        assert statinfo.st_uid == os.geteuid()  # type: ignore
+        assert statinfo.st_gid == gid
+        assert stat.S_IMODE(statinfo.st_mode) == stat.S_IRWXU | stat.S_IRWXG
+        assert statinfo.st_nlink == 1
+
+    def test_rewrite_without_user_keeps_owner_only_mode(self, tmp_path: Path) -> None:
+        # GIVEN a file created by mkstemp, as the runner does for its shell script
+        fd, name = mkstemp(dir=tmp_path)
+        os.close(fd)
+        target = Path(name)
+
+        # WHEN
+        write_file_for_user(target, "echo hi", None, additional_permissions=stat.S_IXUSR)
+
+        # THEN
+        assert target.read_text() == "echo hi"
+        assert stat.S_IMODE(os.stat(target).st_mode) == stat.S_IRWXU
+
+    def test_unresolvable_group_leaves_no_group_permissions(self, tmp_path: Path) -> None:
+        """The group is changed before group bits are added, so a failed group
+        change must leave the file without any group permission.
+        """
+        # GIVEN
+        user = PosixSessionUser(user="unused-by-this-path", group=nonexistent_group_name())
+        target = tmp_path / "embedded.txt"
+
+        # WHEN
+        with pytest.raises(OSError) as excinfo:
+            write_file_for_user(target, "data", user, additional_permissions=stat.S_IXGRP)
+
+        # THEN
+        assert user.group in str(excinfo.value)
+        assert isinstance(excinfo.value.__cause__, LookupError)
+        assert stat.S_IMODE(os.stat(target).st_mode) & stat.S_IRWXG == 0
+
+
+@pytest.mark.skipif(not is_posix(), reason="descriptor-based checks are posix-specific")
+class TestMaterializeRejectsReplacedDestination:
+    """A destination rejected by write_file_for_user() surfaces from materialize()
+    as RuntimeError, the error the script runner turns into a failed action."""
+
+    def test_hardlinked_destination_raises_runtimeerror(self, tmp_path: Path) -> None:
+        # GIVEN
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        victim = outside / "victim.txt"
+        victim.write_text("original-contents")
+        session_dir = tmp_path / "session"
+        session_dir.mkdir()
+        os.link(victim, session_dir / "foo.txt")
+        test_obj = EmbeddedFiles(
+            logger=MagicMock(),
+            scope=EmbeddedFilesScope.STEP,
+            session_files_directory=session_dir,
+        )
+        test_file = EmbeddedFileText_2023_09(
+            name="Foo",
+            type=EmbeddedFileTypes_2023_09.TEXT,
+            filename="foo.txt",
+            data=DataString_2023_09("payload"),
+        )
+
+        # WHEN / THEN
+        with pytest.raises(RuntimeError, match="hard link"):
+            test_obj.materialize([test_file], SymbolTable())
+        assert victim.read_text() == "original-contents"
