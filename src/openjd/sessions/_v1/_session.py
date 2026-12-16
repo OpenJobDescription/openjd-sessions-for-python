@@ -49,7 +49,30 @@ TaskParameterSet = dict[str, Any]
 
 
 class Session:
-    """A context for running actions of an Open Job Description Job."""
+    """A context for running actions of an Open Job Description Job.
+
+    Backed by the openjd-sessions Rust crate, and follows its behavior. A
+    call the crate refuses raises ``SessionRuntimeError`` (the binding's
+    ``SessionError``, a ``RuntimeError``) with the crate's message and
+    changes nothing: ``run_task``, ``enter_environment`` and
+    ``run_subprocess`` unless the session is ``READY``, ``exit_environment``
+    unless it is ``READY`` or ``READY_ENDING``, an unknown, out-of-order or
+    duplicate environment identifier, and a call while another action runs.
+    An accepted call returns once its action is running, or once it has
+    ended if it runs no subprocess (an environment with no onEnter or
+    onExit), and its outcome, errors included, is reported on
+    ``action_status`` and to the callback.
+
+    An action that fails, is canceled or times out makes the session
+    ending-only (``READY_ENDING``), even after
+    ``exit_environment(keep_session_running=True)``, and so does
+    ``exit_environment(keep_session_running=False)``. ``clear_ending_only()``
+    takes it back to ``READY``.
+
+    The actions run on a background thread that logs through ``logging``,
+    and each action method and ``cancel_action`` waits for it, so don't call
+    them while holding a lock that a logging handler takes.
+    """
 
     _rust_session: _RustSession
     _callback: Optional[SessionCallbackType]
@@ -126,11 +149,11 @@ class Session:
             return
 
         status = self._rust_session.action_status
-        # Synthesize a RUNNING ActionStatus. The Rust session may not have
-        # populated action_status yet (it deliberately clears it on the
-        # transition to Running and only sets it once the Rust callback
-        # fires, which is the same race we're fixing). Default the directive
-        # fields to None / 0.0 in that case.
+        # Synthesize a RUNNING ActionStatus. The binding returns once the
+        # action is running, so action_status normally describes it; it can
+        # already be terminal, for example when the action had no script or
+        # ended at once. Default the directive fields to None / 0.0 if it is
+        # missing.
         running_status = ActionStatus(
             state=ActionState.RUNNING,
             exit_code=None,
@@ -244,7 +267,19 @@ class Session:
         return tuple(self._rust_session.environments_entered)
 
     def cancel_action(self, *, time_limit=None, mark_action_failed=False) -> None:
-        seconds = time_limit.total_seconds() if time_limit else None
+        """Cancel the running action. A zero ``time_limit`` terminates at once.
+
+        Raises ``SessionRuntimeError`` if no action is running, or if a cancel
+        is already in progress (the state is ``CANCELING``): unlike
+        ``openjd.sessions.Session``, a second cancel can't shorten the first
+        one's grace period. Also raises it, with "Cannot cancel: the action
+        has not started yet", if the action hasn't installed its cancel token
+        within 20 s, or at once when called from the action's own thread (a
+        logging handler). Raises ``ValueError`` if ``time_limit`` is negative.
+        """
+        # `timedelta(0)` must reach the binding: the crate reads it as
+        # "terminate now", where None means the action's own grace period.
+        seconds = None if time_limit is None else time_limit.total_seconds()
         self._rust_session.cancel_action(seconds, mark_action_failed)
 
     def enter_environment(
@@ -255,6 +290,14 @@ class Session:
         os_env_vars: Optional[dict[str, str]] = None,
         resolved_symtab: Optional[SerializedSymbolTable] = None,
     ) -> EnvironmentIdentifier:
+        """Enter an environment and return its identifier once its onEnter
+        action is running.
+
+        Raises ``SessionRuntimeError`` if the session isn't ``READY``, if
+        ``identifier`` is already entered, or if a second environment with
+        wrap hooks is entered. A failure after that fails the action; the
+        environment still counts as entered and must be exited.
+        """
         # ``resolved_symtab`` is the step-scope symbol table generated
         # by ``create_job`` (available as ``Step.resolved_symtab``).
         # It contains ``Param.*``, ``RawParam.*``, ``Job.Name``,
@@ -281,6 +324,13 @@ class Session:
         keep_session_running: bool = True,
         resolved_symtab: Optional[SerializedSymbolTable] = None,
     ) -> None:
+        """Exit an environment. Returns once its onExit action is running.
+
+        Raises ``SessionRuntimeError`` if the session isn't ``READY`` or
+        ``READY_ENDING``, if ``identifier`` isn't entered, or if it isn't the
+        most recently entered environment. A failure after that fails the
+        action, and the environment still counts as exited.
+        """
         # See ``enter_environment`` for ``resolved_symtab`` semantics.
         self._rust_session.exit_environment(
             identifier=identifier,
@@ -301,6 +351,11 @@ class Session:
         resolved_symtab: Optional[SerializedSymbolTable] = None,
         step_name: Optional[str] = None,
     ) -> None:
+        """Run a task. Returns once its onRun action is running.
+
+        Raises ``SessionRuntimeError`` if the session isn't ``READY``, for example
+        because an earlier action failed and the session is ending-only.
+        """
         # ``resolved_symtab`` is the step-scope symbol table generated
         # by ``create_job`` (available as ``Step.resolved_symtab``).
         # It contains ``Param.*``, ``RawParam.*``, ``Job.Name``,
@@ -338,16 +393,31 @@ class Session:
         use_session_env_vars: bool = True,
         log_banner_message: Optional[str] = None,
     ) -> None:
+        """Run a subprocess in the session. Returns once it is running.
+
+        Raises ``SessionRuntimeError`` if the session isn't ``READY``, if
+        ``command`` is blank, or if ``timeout`` is zero, and ``ValueError``
+        if ``timeout`` is negative, NaN or infinite.
+        """
         self._rust_session.run_subprocess(
             command=command,
             args=args,
-            timeout=float(timeout) if timeout else None,
+            # `timeout=0` must reach the crate, which refuses it.
+            timeout=None if timeout is None else float(timeout),
             os_env_vars=os_env_vars,
             use_session_env_vars=use_session_env_vars,
             log_banner_message=log_banner_message,
         )
         self._fire_initial_running_callback()
         self._poll_for_completion()
+
+    def clear_ending_only(self) -> None:
+        """Take an ending-only session (``READY_ENDING``) back to ``READY``,
+        keeping the environments entered and the last action's status.
+
+        Raises ``SessionRuntimeError`` if the session isn't ``READY_ENDING``.
+        """
+        self._rust_session.clear_ending_only()
 
     def cleanup(self) -> None:
         self._rust_session.cleanup()
@@ -366,9 +436,9 @@ class Session:
     def extend_path_mapping_rules(self, additional: list[PathMappingRule]) -> None:
         """Append additional path mapping rules to this session's rule set.
 
-        Forwards to the Rust Session.extend_path_mapping_rules, which re-sorts
-        rules by source-path length (longest first) so the most specific rule
-        matches first during FormatString resolution.
+        When several rules match a path, the one whose source path has the
+        most names applies, and among rules for the same location the last
+        one given applies, wherever it sits in the list.
 
         Consumers like the Deadline Cloud worker agent call this between
         actions — after an assigned action delivers per-storage-profile or
@@ -379,6 +449,9 @@ class Session:
         ------
         RuntimeError
             If an action is currently in-flight. Call between actions only.
+        SessionRuntimeError
+            If an added rule is invalid, for example a POSIX or WINDOWS
+            ``source_path`` that is not absolute. The rules are unchanged.
         """
         self._rust_session.extend_path_mapping_rules(additional)
 
