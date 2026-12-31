@@ -1,3 +1,15 @@
+## 0.15.1 (2026-12-31)
+
+
+### Features
+* pass ENV_PARAMS values through the Rust-backed v1 Session (#394) ([`c59cc0a`](https://github.com/OpenJobDescription/openjd-sessions-for-python/commit/c59cc0aa414b66cbddf49552716caf8a208c23f2))
+* pass ENV_PARAMS values through the Rust-backed v1 Session ([`c59cc0a`](https://github.com/OpenJobDescription/openjd-sessions-for-python/commit/c59cc0aa414b66cbddf49552716caf8a208c23f2))
+
+### Bug Fixes
+* Retry session directory cleanup on Windows while handles are released (#376) ([`e0c4b55`](https://github.com/OpenJobDescription/openjd-sessions-for-python/commit/e0c4b55bc7b6f6c57b6a47f806d1ac73d1056254))
+* Retry session directory cleanup on Windows while handles are released ([`e0c4b55`](https://github.com/OpenJobDescription/openjd-sessions-for-python/commit/e0c4b55bc7b6f6c57b6a47f806d1ac73d1056254))
+
+
 ## 0.15.0 (2026-12-04)
 
 
