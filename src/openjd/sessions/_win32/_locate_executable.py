@@ -63,7 +63,7 @@ def _locate_for_same_user(
     command: Path, os_env_vars: Optional[dict[str, Optional[str]]], working_dir: str
 ) -> str:
     path_var: Optional[str] = _get_path_var_for_shutil_which(os_env_vars, working_dir)
-    exe = str(shutil.which(str(command), path=path_var))
+    exe = shutil.which(str(command), path=path_var)
     if not exe:
         raise RuntimeError("Could not find executable file: %s" % command)
     return exe
