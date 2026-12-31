@@ -251,18 +251,45 @@ class Session:
         self,
         *,
         environment: EnvironmentModel,
+        resolved_symtab: SerializedSymbolTable,
         identifier: Optional[EnvironmentIdentifier] = None,
         os_env_vars: Optional[dict[str, str]] = None,
-        resolved_symtab: Optional[SerializedSymbolTable] = None,
     ) -> EnvironmentIdentifier:
-        # ``resolved_symtab`` is the step-scope symbol table generated
-        # by ``create_job`` (available as ``Step.resolved_symtab``).
-        # It contains ``Param.*``, ``RawParam.*``, ``Job.Name``,
-        # ``Step.Name``, and the step-level let-binding values. Without
-        # it, the runner sees an empty symtab and any ``{{ Param.X }}``
-        # interpolation or expression in the environment script will
-        # fail with ``Undefined variable``. ``None`` is fine when the
-        # environment script doesn't reference any of those names.
+        """Enter ``environment`` and return its identifier.
+
+        Pass that identifier, not the Environment's ``name``, to
+        ``exit_environment``.
+
+        ``resolved_symtab`` is required: the Environment's full symbol table,
+        every symbol its variables, ``let`` bindings and actions read. An
+        Environment from ``create_job``, a Job Environment
+        (``Job.job_environments``) or a Step Environment
+        (``Step.step_environments``), carries its own as
+        ``environment.resolved_symtab``; pass that. The session builds no
+        ``Param.*`` or ``RawParam.*`` from its ``job_parameter_values`` except
+        the path-mapped ``Param.*`` of PATH and LIST[PATH] parameters, so an
+        action that reads a symbol the symbol table lacks fails with
+        ``Undefined variable``.
+
+        ENV_PARAMS: the Environment's parameter values travel in
+        ``resolved_symtab``, as ``Env.RawParam.<name>`` for every value and
+        ``Env.Param.<name>`` for every value that is not a PATH or LIST[PATH].
+        For a Step, pass
+        ``Step.environment_parameters_for(document=..., environment=...)``'s
+        ``environment_symbol_table(base=environment.resolved_symtab)``. The
+        session binds them for this Environment's own variables, actions,
+        embedded files and wrap hooks, and nothing else, with ``Env.Param.<name>``
+        of a PATH value, and each LIST[PATH] element, path-mapped, and keeps them
+        until it is exited, so its ``onExit`` sees them too. As in
+        openjd-sessions, it checks the form of those entries but not the values
+        against the Environment's parameter definitions. It knows no parameter's
+        type, so a symbol table built by hand must send a PATH or LIST[PATH]
+        value under ``Env.RawParam`` only and any other value under both names;
+        neither mistake can be detected. ``SessionRuntimeError`` is raised before anything is
+        recorded when the entries cannot be bound, for example an
+        ``Env.Param.<name>`` of type ``path``, or when a PATH value or
+        LIST[PATH] element is longer than path mapping's 32,768-byte limit.
+        """
         eid = self._rust_session.enter_environment(
             environment=environment,
             identifier=identifier,
@@ -281,7 +308,15 @@ class Session:
         keep_session_running: bool = True,
         resolved_symtab: Optional[SerializedSymbolTable] = None,
     ) -> None:
-        # See ``enter_environment`` for ``resolved_symtab`` semantics.
+        """Exit the entered Environment ``identifier``.
+
+        ``resolved_symtab`` is optional, unlike ``enter_environment``'s.
+        Without one, or with one the session can't build, ``onExit`` resolves
+        against the symbol table the Environment was entered with. ENV_PARAMS:
+        ``onExit`` binds the values the Environment was entered with, and
+        ignores the ``Env.Param.*`` and ``Env.RawParam.*`` entries of
+        ``resolved_symtab``.
+        """
         self._rust_session.exit_environment(
             identifier=identifier,
             resolved_symtab=resolved_symtab,
@@ -297,19 +332,19 @@ class Session:
         step_script: StepScriptModel,
         task_parameter_values: TaskParameterSet,
         os_env_vars: Optional[dict[str, str]] = None,
+        resolved_symtab: SerializedSymbolTable,
         log_task_banner: bool = True,
-        resolved_symtab: Optional[SerializedSymbolTable] = None,
         step_name: Optional[str] = None,
     ) -> None:
-        # ``resolved_symtab`` is the step-scope symbol table generated
-        # by ``create_job`` (available as ``Step.resolved_symtab``).
-        # It contains ``Param.*``, ``RawParam.*``, ``Job.Name``,
-        # ``Step.Name``, and the step-level let-binding values. The
-        # runner layers ``Session.*`` and ``Task.*`` values on top to
-        # evaluate the script-level let bindings and the action
-        # arguments. ``None`` is fine when the script has no let
-        # bindings and no expression interpolation that depends on
-        # step-scope state.
+        # ``resolved_symtab`` is required: the task's symbol table,
+        # generated by ``create_job`` as ``Step.resolved_symtab``, whose
+        # docstring lists what it holds. The runner layers the
+        # path-mapped ``Param.*`` of PATH and LIST[PATH] parameters,
+        # ``Session.*`` and ``Task.*`` on top and builds no other job-scope
+        # symbol. It raises ``SessionRuntimeError`` before the action starts
+        # when the symbol table has an ``Env.Param.*`` or ``Env.RawParam.*``
+        # entry, since an Environment's parameter values are never in a
+        # Task's scope.
         #
         # ``step_name`` is surfaced as ``WrappedStep.Name`` to a wrapping
         # environment's ``onWrapTaskRun`` hook (RFC 0008).

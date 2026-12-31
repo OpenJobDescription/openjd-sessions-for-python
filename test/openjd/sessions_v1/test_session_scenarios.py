@@ -196,7 +196,9 @@ class TestSessionScenarios:
         ) as session:
             # Enter job environments
             for env in job.jobEnvironments or []:
-                env_id = session.enter_environment(environment=env)
+                env_id = session.enter_environment(
+                    environment=env, resolved_symtab=env.resolved_symtab
+                )
                 job_env_ids.append(env_id)
                 while session.state not in _QUIESCENT_STATES:
                     import time
